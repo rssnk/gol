@@ -10,12 +10,23 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ROWS 16
+#define INPUT_BUF_CAP 256
+
+#define ROWS 32
 #define COLS 32
 
 #define DEFAULT_FPS 10
 #define MAX_FPS 60
 #define MIN_FPS 3
+
+#define BG_ESCAPE_SEQ "\033[48;2;%d;%d;%dm"
+#define FG_ESCAPE_SEQ "\033[38;2;%d;%d;%dm"
+#define END_ESCAPE_SEQ "\033[0m"
+
+#define PIXEL_CHAR "▄"
+
+#define ALIVE_RGB 64, 240, 32
+#define DEAD_RGB 0, 0, 0
 
 #define CELL_FREQ_FAC .33
 
@@ -25,11 +36,13 @@
 #define SPEED_DOWN_CHAR 'd'
 #define VERBOSE_CHAR    'v'
 
-#define INPUT_BUF_CAP 256
-
 typedef struct {
-    char input_char;
     pthread_mutex_t mut;
+    char command;
+    bool quit;
+    bool verbose;
+    bool reset;
+    uint fps;
 } game_state;
 
 void fill_field(size_t rows, size_t cols, bool *field) {
@@ -43,9 +56,22 @@ void fill_field(size_t rows, size_t cols, bool *field) {
 }
 
 void display(size_t rows, size_t cols, const bool *buf) {
-    for (size_t i = 0; i < rows; i++) {
+    for (size_t i = 0; i < rows; i += 2) {
         for (size_t j = 0; j < cols; j++) {
-            putchar(buf[i * cols + j] ? '*' : '.');
+            bool upper = buf[i * cols + j];
+            bool lower = buf[(i + 1) * cols + j];
+
+            if (upper) {
+                printf(BG_ESCAPE_SEQ, ALIVE_RGB);
+            } else {
+                printf(BG_ESCAPE_SEQ, DEAD_RGB);
+            }
+            if (lower) {
+                printf(FG_ESCAPE_SEQ, ALIVE_RGB);
+            } else {
+                printf(FG_ESCAPE_SEQ, DEAD_RGB);
+            }
+            printf(PIXEL_CHAR END_ESCAPE_SEQ);
         }
         putchar('\n');
     }
@@ -61,9 +87,9 @@ bool get_cell(size_t rows, size_t cols, const bool *field, int row, int col) {
 
 uint count_neighbours(size_t rows, size_t cols, const bool *field, int row, int col) {
     uint neighbours = 0;
-    for (int x = -1; x < 2; x++) {
-        for (int y = -1; y < 2; y++) {
-            if (get_cell(rows, cols, field, (x + row), (y + col))) {
+    for (int y = -1; y < 2; y++) {
+        for (int x = -1; x < 2; x++) {
+            if (get_cell(rows, cols, field, (y + row), (x + col))) {
                 neighbours++;
             }
         }
@@ -72,7 +98,9 @@ uint count_neighbours(size_t rows, size_t cols, const bool *field, int row, int 
     return neighbours;
 }
 
-void *poll_input(void *arg) {
+void *process_input(void *arg) {
+    game_state *input = (game_state*)arg;
+
     struct pollfd fd = {
         .fd = STDIN_FILENO,
         .events = POLLIN
@@ -86,24 +114,29 @@ void *poll_input(void *arg) {
         if (n == -1) continue;
         if (n == 0) break; // eof
 
-        game_state *input = (game_state*)arg;
+        char command = buf[n-1];
+
         pthread_mutex_lock(&input->mut);
-        input->input_char = buf[n-1];
+
+        input->command = command;
+        switch (command) {
+        case QUIT_CHAR:    input->quit = true;    break;
+        case VERBOSE_CHAR: input->verbose = true; break;
+        case RESET_CHAR:   input->reset = true;   break;
+        case SPEED_UP_CHAR:
+            if (input->fps < MAX_FPS) input->fps += 2;
+            break;
+        case SPEED_DOWN_CHAR:
+            if (input->fps > MIN_FPS) input->fps -= 2;
+            break;
+        }
+
         pthread_mutex_unlock(&input->mut);
 
-        if (buf[n-1] == QUIT_CHAR) break;
+        if (input->quit) break;
     }
 
     return NULL;
-}
-
-char read_input(game_state *input) {
-    char c;
-    pthread_mutex_lock(&input->mut);
-    c = input->input_char;
-    input->input_char = 0;
-    pthread_mutex_unlock(&input->mut);
-    return c;
 }
 
 int main(void) {
@@ -112,65 +145,70 @@ int main(void) {
     // hide the cursor
     printf("\033[?25l");
 
+    // saving current term state and disabling canonical mode and echo
     struct termios oldt, newt;
     tcgetattr(STDIN_FILENO, &oldt);
     newt = oldt;
-    // disable canonical mode (line buffering) and echo
-    // TODO what I need here
     newt.c_lflag &= ~(ICANON | ECHO);
     tcsetattr(STDIN_FILENO, TCSANOW, &newt);
 
-    game_state input = {0};
-    pthread_mutex_init(&input.mut, NULL);
+    game_state state = {
+        .fps = DEFAULT_FPS
+    };
+    pthread_mutex_init(&state.mut, NULL);
+
     pthread_t input_th;
-    if (pthread_create(&input_th, NULL, poll_input, &input) != 0) return 1;
+    if (pthread_create(&input_th, NULL, process_input, &state) != 0) return 1;
 
     bool front[ROWS*COLS] = {0};
     bool back[ROWS*COLS]  = {0};
 
     fill_field(ROWS, COLS, front);
     memcpy(back, front, ROWS*COLS);
-    display(ROWS, COLS, front);
 
-    bool quit = false;
     bool verbose = false;
-    uint fps = DEFAULT_FPS;
-    while (!quit) {
-        char input_char = read_input(&input);
-        switch (input_char) {
-        case QUIT_CHAR:
-            quit = true;
+    bool reset = false;
+    uint fps;
+    char command;
+
+    display(ROWS, COLS, front);
+    while (true) {
+        pthread_mutex_lock(&state.mut);
+
+        if (state.quit) {
+            pthread_mutex_unlock(&state.mut);
             break;
-        case RESET_CHAR:
+        }
+        fps = state.fps;
+        verbose = state.verbose;
+        command = state.command;
+        reset = state.reset;
+        state.reset = false;
+
+        pthread_mutex_unlock(&state.mut);
+
+        if (reset) {
             fill_field(ROWS, COLS, front);
             memcpy(back, front, ROWS*COLS);
-            break;
-        case SPEED_UP_CHAR:
-            if (fps < MAX_FPS) fps += 2;
-            break;
-        case SPEED_DOWN_CHAR:
-            if (fps > MIN_FPS) fps -= 2;
-            break;
-        case VERBOSE_CHAR:
-            verbose = !verbose;
-            break;
         }
 
         for (int i = 0; i < ROWS; i++) {
             for (int j = 0; j < COLS; j++) {
                 bool cell = front[i * COLS + j];
                 uint neighbours = count_neighbours(ROWS, COLS, front, i, j);
-                if (neighbours < 2 && cell)   back[i * COLS + j] = false;
-                if (neighbours > 3 && cell)   back[i * COLS + j] = false;
+                if (neighbours < 2  && cell)  back[i * COLS + j] = false;
+                if (neighbours > 3  && cell)  back[i * COLS + j] = false;
                 if (neighbours == 3 && !cell) back[i * COLS + j] = true;
             }
         }
         memcpy(front, back, ROWS*COLS);
 
-        printf("\033[%dF", ROWS);
+        // clear screen
+        printf("\033[%dF", ROWS/2);
         display(ROWS, COLS, front);
-        if (verbose) printf("key %c fps %3d", input_char == 0 ? ' ' : input_char, fps);
-        else printf("\033[2K");
+
+        if (verbose) printf("key %c fps %3d", command == 0 ? ' ' : command, fps);
+        else printf("\033[2K"); // clears line
 
         usleep(((uint)(1000/fps)) * 1000);
     }
@@ -179,5 +217,6 @@ int main(void) {
     tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
     // re-enable cursor
     printf("\n\033[?25h");
+
     return 0;
 }
