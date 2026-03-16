@@ -15,20 +15,25 @@
 #define ROWS 32
 #define COLS 32
 
+#define CELL_FREQ_FAC .33
+
 #define DEFAULT_FPS 10
 #define MAX_FPS 60
 #define MIN_FPS 3
 
-#define BG_ESCAPE_SEQ "\033[48;2;%d;%d;%dm"
-#define FG_ESCAPE_SEQ "\033[38;2;%d;%d;%dm"
-#define END_ESCAPE_SEQ "\033[0m"
+#define UPPER_BLOCK_CHAR "▀"
+#define LOWER_BLOCK_CHAR "▄"
+#define FULL_BLOCK_CHAR  "█"
 
-#define PIXEL_CHAR "▄"
+#define DEAD_RGB  "0;0;0"
+#define ALIVE_RGB "64;240;32"
 
-#define ALIVE_RGB 64, 240, 32
-#define DEAD_RGB 0, 0, 0
+#define BG_SEQ    "\033[48;2;"DEAD_RGB"m"
+#define ALIVE_SEQ "\033[38;2;"ALIVE_RGB"m"
+#define END_SEQ   "\033[0m"
 
-#define CELL_FREQ_FAC .33
+#define ONE_ALIVE_SEQ_FMT BG_SEQ ALIVE_SEQ "%s" END_SEQ
+#define TWO_DEAD_ROWS_SEQ BG_SEQ " " END_SEQ
 
 #define QUIT_CHAR       'q'
 #define RESET_CHAR      'r'
@@ -61,17 +66,15 @@ void display(size_t rows, size_t cols, const bool *buf) {
             bool upper = buf[i * cols + j];
             bool lower = buf[(i + 1) * cols + j];
 
-            if (upper) {
-                printf(BG_ESCAPE_SEQ, ALIVE_RGB);
+            if (upper && lower) {
+                printf(ONE_ALIVE_SEQ_FMT, FULL_BLOCK_CHAR);
+            } else if (upper) {
+                printf(ONE_ALIVE_SEQ_FMT, UPPER_BLOCK_CHAR);
+            } else if (lower) {
+                printf(ONE_ALIVE_SEQ_FMT, LOWER_BLOCK_CHAR);
             } else {
-                printf(BG_ESCAPE_SEQ, DEAD_RGB);
+                printf(TWO_DEAD_ROWS_SEQ);
             }
-            if (lower) {
-                printf(FG_ESCAPE_SEQ, ALIVE_RGB);
-            } else {
-                printf(FG_ESCAPE_SEQ, DEAD_RGB);
-            }
-            printf(PIXEL_CHAR END_ESCAPE_SEQ);
         }
         putchar('\n');
     }
@@ -80,8 +83,8 @@ void display(size_t rows, size_t cols, const bool *buf) {
 bool get_cell(size_t rows, size_t cols, const bool *field, int row, int col) {
     if ((size_t) row == rows) row = 0;
     if ((size_t) col == cols) col = 0;
-    if (row < 0)     row = rows - 1;
-    if (col < 0)     col = cols - 1;
+    if (row < 0) row = rows - 1;
+    if (col < 0) col = cols - 1;
     return field[row * cols + col];
 }
 
